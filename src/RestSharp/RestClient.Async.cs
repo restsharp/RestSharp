@@ -20,6 +20,8 @@ namespace RestSharp;
 
 public partial class RestClient {
     // Default HttpClient timeout
+    internal const int MaxDownloadErrorBodyBytes = 1024 * 1024;
+
     readonly TimeSpan _defaultTimeout = TimeSpan.FromSeconds(100);
 
     /// <inheritdoc />
@@ -36,7 +38,7 @@ public partial class RestClient {
                 )
                 .ConfigureAwait(false)
             : GetErrorResponse(request, internalResponse.Exception, internalResponse.TimeoutToken);
-        await FinalizeResponseAsync(response, cancellationToken).ConfigureAwait(false);
+        await FinalizeResponseAsync(request, response, cancellationToken).ConfigureAwait(false);
 
         return Options.ThrowOnAnyError ? response.ThrowIfError() : response;
     }
@@ -44,9 +46,7 @@ public partial class RestClient {
     /// <inheritdoc />
     [PublicAPI]
     public async Task<DownloadResult> DownloadAsync(RestRequest request, CancellationToken cancellationToken = default) {
-        // Make sure we only read the headers, so we can stream the content body efficiently
-        request.CompletionOption = HttpCompletionOption.ResponseHeadersRead;
-        var internalResponse = await ExecuteRequestAsync(request, cancellationToken).ConfigureAwait(false);
+        var internalResponse = await ExecuteDownloadRequestAsync(request, cancellationToken).ConfigureAwait(false);
 
         if (internalResponse.Exception != null || internalResponse.ResponseMessage == null) {
             using (internalResponse) {
@@ -55,7 +55,8 @@ public partial class RestClient {
                     internalResponse.Exception ?? new HttpRequestException("No response received"),
                     internalResponse.TimeoutToken
                 );
-                return await FinalizeDownloadResult(null, errorResponse, cancellationToken).ConfigureAwait(false);
+                return await FinalizeDownloadResult(request, null, errorResponse, false, null, cancellationToken)
+                    .ConfigureAwait(false);
             }
         }
 
@@ -64,23 +65,156 @@ public partial class RestClient {
 
         if (!httpResponse.IsSuccessStatusCode) {
             using (internalResponse) {
-                var failureResponse = await RestResponse.FromHttpResponse(
-                    httpResponse, request, Options, cookies, cancellationToken
+                var (failureResponse, isTruncated) = await ReadErrorDownloadResponseAsync(
+                    httpResponse,
+                    request,
+                    cookies,
+                    internalResponse.TimeoutToken,
+                    cancellationToken
                 ).ConfigureAwait(false);
-                return await FinalizeDownloadResult(null, failureResponse, cancellationToken).ConfigureAwait(false);
+                return await FinalizeDownloadResult(request, null, failureResponse, isTruncated, null, cancellationToken)
+                    .ConfigureAwait(false);
             }
         }
 
+        Stream? stream = null;
         try {
-            var stream = await httpResponse.ReadResponseStream(request.ResponseWriter, cancellationToken).ConfigureAwait(false);
+            stream = await httpResponse.ReadResponseStream(request.ResponseWriter, cancellationToken).ConfigureAwait(false);
+
+            if (stream == null) {
+                var noStreamResponse = RestResponse.FromHttpResponseHeaders(httpResponse, request, Options, cookies);
+                internalResponse.Dispose();
+                return await FinalizeDownloadResult(request, null, noStreamResponse, false, null, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
             var successResponse = RestResponse.FromHttpResponseHeaders(httpResponse, request, Options, cookies);
-            var result = await FinalizeDownloadResult(stream, successResponse, cancellationToken).ConfigureAwait(false);
+            internalResponse.DisposeTimeout();
+            var ownedStream = new OwnedResponseStream(stream, internalResponse, httpResponse, successResponse);
+            stream = ownedStream;
+            return await FinalizeDownloadResult(
+                request,
+                ownedStream,
+                successResponse,
+                false,
+                internalResponse,
+                cancellationToken
+            ).ConfigureAwait(false);
+        }
+        catch {
+            stream?.Dispose();
+            internalResponse.Dispose();
+            throw;
+        }
+    }
+
+    async Task<(RestResponse Response, bool IsTruncated)> ReadErrorDownloadResponseAsync(
+        HttpResponseMessage httpResponse,
+        RestRequest         request,
+        CookieCollection?   cookies,
+        CancellationToken   timeoutToken,
+        CancellationToken   cancellationToken
+    ) {
+        var failureResponse = RestResponse.FromHttpResponseHeaders(httpResponse, request, Options, cookies);
+
+        if (request.AdvancedResponseWriter != null) {
+            try {
+                return (request.AdvancedResponseWriter.Invoke(httpResponse, request), false);
+            }
+            catch (Exception ex) {
+                PopulateBodyReadFailure(failureResponse, ex, timeoutToken);
+                return (failureResponse, false);
+            }
+        }
+
+        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(timeoutToken, cancellationToken);
+
+        try {
+            var stream = await httpResponse.ReadResponseStream(request.ResponseWriter, readCts.Token).ConfigureAwait(false);
+            if (stream == null) {
+                return (failureResponse, false);
+            }
+
+#if NET
+            await using var _ = stream;
+#else
+            using var _ = stream;
+#endif
+            var (bytes, truncated) = await stream
+                .ReadAsBytesLimited(MaxDownloadErrorBodyBytes, readCts.Token)
+                .ConfigureAwait(false);
+
+            failureResponse.RawBytes = bytes;
+            failureResponse.Content  = await httpResponse.GetResponseString(bytes, Options.Encoding).ConfigureAwait(false);
+#if NET
+            if (!truncated) {
+                failureResponse.TrailingHeaders = httpResponse.TrailingHeaders.GetHeaderParameters();
+            }
+#endif
+            return (failureResponse, truncated);
+        }
+        catch (Exception ex) {
+            PopulateBodyReadFailure(failureResponse, ex, timeoutToken);
+            return (failureResponse, false);
+        }
+    }
+
+    static void PopulateBodyReadFailure(RestResponse failureResponse, Exception ex, CancellationToken timeoutToken) {
+        failureResponse.ResponseStatus = ex is OperationCanceledException
+            ? timeoutToken.IsCancellationRequested
+                ? ResponseStatus.TimedOut
+                : ResponseStatus.Aborted
+            : ResponseStatus.Error;
+        failureResponse.AddException(ex);
+    }
+
+    async Task<DownloadResult> FinalizeDownloadResult(
+        RestRequest       request,
+        Stream?           stream,
+        RestResponse      response,
+        bool              isErrorBodyTruncated,
+        IDisposable?      responseOwner,
+        CancellationToken cancellationToken
+    ) {
+        await FinalizeResponseAsync(request, response, cancellationToken).ConfigureAwait(false);
+        return new(stream, response, responseOwner, isErrorBodyTruncated);
+    }
+
+    async Task FinalizeResponseAsync(RestRequest request, RestResponse response, CancellationToken cancellationToken) {
+        response.MergedParameters = new RequestParameters(request.Parameters.Union(DefaultParameters));
+        await OnAfterRequest(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    [PublicAPI]
+    public async Task<Stream?> DownloadStreamAsync(RestRequest request, CancellationToken cancellationToken = default) {
+        var internalResponse = await ExecuteDownloadRequestAsync(request, cancellationToken).ConfigureAwait(false);
+
+        try {
+            var exception = internalResponse.Exception
+                ?? internalResponse.ResponseMessage?.MaybeException(Options.SetErrorExceptionOnUnsuccessfulStatusCode);
+
+            if (exception != null) {
+                internalResponse.Dispose();
+                return Options.ThrowOnAnyError ? throw exception : null;
+            }
+
+            if (internalResponse.ResponseMessage == null) {
+                internalResponse.Dispose();
+                return null;
+            }
+
+            var stream = await internalResponse.ResponseMessage
+                .ReadResponseStream(request.ResponseWriter, cancellationToken)
+                .ConfigureAwait(false);
 
             if (stream == null) {
                 internalResponse.Dispose();
+                return null;
             }
 
-            return result;
+            internalResponse.DisposeTimeout();
+            return new OwnedResponseStream(stream, internalResponse);
         }
         catch {
             internalResponse.Dispose();
@@ -88,31 +222,10 @@ public partial class RestClient {
         }
     }
 
-    async Task<DownloadResult> FinalizeDownloadResult(
-        Stream?           stream,
-        RestResponse      response,
-        CancellationToken cancellationToken
-    ) {
-        await FinalizeResponseAsync(response, cancellationToken).ConfigureAwait(false);
-        return new(stream, response);
-    }
-
-    async Task FinalizeResponseAsync(RestResponse response, CancellationToken cancellationToken) {
-        response.MergedParameters = new RequestParameters(response.Request.Parameters.Union(DefaultParameters));
-        await OnAfterRequest(response, cancellationToken).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc />
-    [PublicAPI]
-    public async Task<Stream?> DownloadStreamAsync(RestRequest request, CancellationToken cancellationToken = default) {
-        var result = await DownloadAsync(request, cancellationToken).ConfigureAwait(false);
-
-        if (!result.IsSuccess && Options.ThrowOnAnyError) {
-            var exception = result.Response.ErrorException ?? result.Response.GetException();
-            if (exception != null) throw exception;
-        }
-
-        return result.Stream;
+    Task<HttpResponse> ExecuteDownloadRequestAsync(RestRequest request, CancellationToken cancellationToken) {
+        // Make sure we only read the headers, so we can stream the content body efficiently
+        request.CompletionOption = HttpCompletionOption.ResponseHeadersRead;
+        return ExecuteRequestAsync(request, cancellationToken);
     }
 
     static RestResponse GetErrorResponse(RestRequest request, Exception exception, CancellationToken timeoutToken) {
@@ -173,50 +286,56 @@ public partial class RestClient {
         var httpMethod = AsHttpMethod(request.Method);
         var url        = new Uri(this.BuildUriString(request));
 
-        using var timeoutCts = new CancellationTokenSource(request.Timeout ?? Options.Timeout ?? _defaultTimeout);
-        using var cts        = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, cancellationToken);
+        var timeoutCts = new CancellationTokenSource(request.Timeout ?? Options.Timeout ?? _defaultTimeout);
+        try {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, cancellationToken);
 
-        var ct = cts.Token;
+            var ct = cts.Token;
 
-        // Make sure we have a cookie container if not provided in the request
-        var cookieContainer = request.CookieContainer ??= new();
-        AddPendingCookies(cookieContainer, url, request);
+            // Make sure we have a cookie container if not provided in the request
+            var cookieContainer = request.CookieContainer ??= new();
+            AddPendingCookies(cookieContainer, url, request);
 
-        var headers = new RequestHeaders()
-            .AddHeaders(request.Parameters)
-            .AddHeaders(DefaultParameters)
-            .AddAcceptHeader(AcceptedContentTypes)
-            .AddCookieHeaders(url, cookieContainer)
-            .AddCookieHeaders(url, Options.CookieContainer);
+            var headers = new RequestHeaders()
+                .AddHeaders(request.Parameters)
+                .AddHeaders(DefaultParameters)
+                .AddAcceptHeader(AcceptedContentTypes)
+                .AddCookieHeaders(url, cookieContainer)
+                .AddCookieHeaders(url, Options.CookieContainer);
 
-        var message = new HttpRequestMessage(httpMethod, url);
-        message.Content                = initialContent.BuildContent();
-        message.Headers.Host           = Options.BaseHost;
-        message.Headers.CacheControl   = request.CachePolicy ?? Options.CachePolicy;
-        message.Headers.ExpectContinue = Options.Expect100Continue;
-        message.Version                = request.Version;
-        message.AddHeaders(headers);
+            var message = new HttpRequestMessage(httpMethod, url);
+            message.Content                = initialContent.BuildContent();
+            message.Headers.Host           = Options.BaseHost;
+            message.Headers.CacheControl   = request.CachePolicy ?? Options.CachePolicy;
+            message.Headers.ExpectContinue = Options.Expect100Continue;
+            message.Version                = request.Version;
+            message.AddHeaders(headers);
 
 #pragma warning disable CS0618 // Type or member is obsolete
-        if (request.OnBeforeRequest != null) await request.OnBeforeRequest(message).ConfigureAwait(false);
+            if (request.OnBeforeRequest != null) await request.OnBeforeRequest(message).ConfigureAwait(false);
 #pragma warning restore CS0618 // Type or member is obsolete
-        await OnBeforeHttpRequest(request, message, cancellationToken).ConfigureAwait(false);
+            await OnBeforeHttpRequest(request, message, cancellationToken).ConfigureAwait(false);
 
-        var (responseMessage, finalUrl, error) = await SendWithRedirectsAsync(
-            message, url, httpMethod, request, cookieContainer, contentToDispose, ct
-        ).ConfigureAwait(false);
+            var (responseMessage, finalUrl, error) = await SendWithRedirectsAsync(
+                message, url, httpMethod, request, cookieContainer, contentToDispose, ct
+            ).ConfigureAwait(false);
 
-        DisposeContent(contentToDispose);
+            DisposeContent(contentToDispose);
 
-        if (error != null) {
-            return new(null, finalUrl, null, error, timeoutCts.Token);
+            if (error != null) {
+                return new(null, finalUrl, null, error, timeoutCts.Token, timeoutCts);
+            }
+
+#pragma warning disable CS0618 // Type or member is obsolete
+            if (request.OnAfterRequest != null) await request.OnAfterRequest(responseMessage!).ConfigureAwait(false);
+#pragma warning restore CS0618 // Type or member is obsolete
+            await OnAfterHttpRequest(request, responseMessage!, cancellationToken).ConfigureAwait(false);
+            return new(responseMessage, finalUrl, cookieContainer, null, timeoutCts.Token, timeoutCts);
         }
-
-#pragma warning disable CS0618 // Type or member is obsolete
-        if (request.OnAfterRequest != null) await request.OnAfterRequest(responseMessage!).ConfigureAwait(false);
-#pragma warning restore CS0618 // Type or member is obsolete
-        await OnAfterHttpRequest(request, responseMessage!, cancellationToken).ConfigureAwait(false);
-        return new(responseMessage, finalUrl, cookieContainer, null, timeoutCts.Token);
+        catch {
+            timeoutCts.Dispose();
+            throw;
+        }
     }
 
     async Task<(HttpResponseMessage? Response, Uri FinalUrl, Exception? Error)> SendWithRedirectsAsync(
@@ -443,14 +562,25 @@ public partial class RestClient {
         }
     }
 
-    record HttpResponse(
-        HttpResponseMessage? ResponseMessage,
-        Uri                  Url,
-        CookieContainer?     CookieContainer,
-        Exception?           Exception,
-        CancellationToken    TimeoutToken
+    sealed record HttpResponse(
+        HttpResponseMessage?     ResponseMessage,
+        Uri                      Url,
+        CookieContainer?         CookieContainer,
+        Exception?               Exception,
+        CancellationToken        TimeoutToken,
+        CancellationTokenSource? TimeoutCts = null
     ) : IDisposable {
-        public void Dispose() => ResponseMessage?.Dispose();
+        CancellationTokenSource? _timeoutCts = TimeoutCts;
+        int                      _disposed;
+
+        public void DisposeTimeout() => Interlocked.Exchange(ref _timeoutCts, null)?.Dispose();
+
+        public void Dispose() {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0) {
+                ResponseMessage?.Dispose();
+                DisposeTimeout();
+            }
+        }
     }
 
     internal static HttpMethod AsHttpMethod(Method method)

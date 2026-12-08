@@ -101,15 +101,25 @@ public sealed class DownloadResultTests : IDisposable {
 
     [Fact]
     public async Task DownloadAsync_transport_error_populates_error_response_without_throwing() {
-        using var client = new RestClient(new RestClientOptions("http://this.cannot.exist.invalid:8001") { ThrowOnAnyError = true });
+        using var client = new RestClient(
+            new RestClientOptions("https://dummy.org") {
+                ConfigureMessageHandler = _ => new ThrowingMessageHandler(new HttpRequestException("Simulated transport failure")),
+                ThrowOnAnyError         = true
+            }
+        );
 
-        var result = await client.DownloadAsync(new RestRequest("/"));
+        using var result = await client.DownloadAsync(new RestRequest("/"));
 
         result.IsSuccess.Should().BeFalse();
         result.Stream.Should().BeNull();
         result.Response.ResponseStatus.Should().Be(ResponseStatus.Error);
-        result.Response.ErrorException.Should().NotBeNull();
-        result.Response.ErrorMessage.Should().NotBeNullOrEmpty();
+        result.Response.ErrorException.Should().BeOfType<HttpRequestException>();
+        result.Response.ErrorMessage.Should().Contain("Simulated transport failure");
+    }
+
+    sealed class ThrowingMessageHandler(Exception exception) : HttpMessageHandler {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromException<HttpResponseMessage>(exception);
     }
 
     [Fact]

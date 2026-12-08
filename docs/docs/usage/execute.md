@@ -144,11 +144,30 @@ The same two extensions also exist for `PUT` requests (`PutJsonAsync`);
 
 ## Downloading binary data
 
-There are two functions that allow you to download binary data from the remote API.
+There are three functions that allow you to download binary data from the remote API.
 
-First, there's `DownloadDataAsync`, which returns `Task<byte[]`. It will read the binary response to the end, and return the whole binary content as a byte array. It works well for downloading smaller files.
+First, there's `DownloadDataAsync`, which returns `Task<byte[]>`. It will read the binary response to the end, and return the whole binary content as a byte array. It works well for downloading smaller files.
 
-For larger responses, you can use `DownloadStreamAsync` that returns `Task<Stream>`. This function allows you to open a stream reader and asynchronously stream large responses to memory or disk.
+For larger responses, you can use `DownloadStreamAsync` that returns `Task<Stream>`. This function allows you to open a stream reader and asynchronously stream large responses to memory or disk. Existing callers of `DownloadStreamAsync` continue to work unchanged.
+
+### Inspectable downloads
+
+When you need to inspect HTTP metadata — such as status codes, headers like `Retry-After`, or the error response body on failures — while still streaming successful payloads, use `DownloadAsync` (also exposed via `IDownloadClient`), which returns `Task<DownloadResult>`:
+
+```csharp
+using var result = await client.DownloadAsync(request, cancellationToken);
+
+if (!result.IsSuccess) {
+    // Inspect status, headers (e.g. Retry-After), or bounded error body on failure
+    Console.WriteLine($"Download failed ({result.Response.StatusCode}): {result.Response.Content}");
+    return;
+}
+
+await using var stream = result.Stream!;
+// Stream the successful payload without eagerly buffering it into memory
+```
+
+On unsuccessful HTTP responses, `DownloadAsync` buffers up to 1 MiB of the failure body into `result.Response` (setting `result.IsErrorBodyTruncated` if more bytes arrived). Always dispose either the returned `DownloadResult` or its `Stream` when finished reading.
 
 ## JSON streaming
 

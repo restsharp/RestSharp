@@ -56,17 +56,28 @@ public class RestResponse(RestRequest request) : RestResponseBase(request) {
             var bytes   = stream == null ? null : await stream.ReadAsBytes(cancellationToken).ConfigureAwait(false);
             var content = bytes == null ? null : await httpResponse.GetResponseString(bytes, options.Encoding).ConfigureAwait(false);
 
-            return FromHttpResponseHeaders(httpResponse, request, options, cookieCollection, bytes, content);
+            return FromHttpResponseHeaders(
+                httpResponse,
+                request,
+                options,
+                cookieCollection,
+                bytes,
+                content
+#if NET
+              , httpResponse.TrailingHeaders.GetHeaderParameters()
+#endif
+            );
         }
     }
 
     internal static RestResponse FromHttpResponseHeaders(
-        HttpResponseMessage       httpResponse,
-        RestRequest               request,
-        ReadOnlyRestClientOptions options,
-        CookieCollection?         cookieCollection,
-        byte[]?                   bytes   = null,
-        string?                   content = null
+        HttpResponseMessage                   httpResponse,
+        RestRequest                           request,
+        ReadOnlyRestClientOptions             options,
+        CookieCollection?                     cookieCollection,
+        byte[]?                               bytes           = null,
+        string?                               content         = null,
+        IReadOnlyCollection<HeaderParameter>? trailingHeaders = null
     ) => new(request) {
         Content             = content,
         ContentEncoding     = httpResponse.Content?.Headers.ContentEncoding ?? Array.Empty<string>(),
@@ -84,9 +95,7 @@ public class RestResponse(RestRequest request) : RestResponseBase(request) {
         Server              = httpResponse.Headers.Server.ToString(),
         StatusCode          = httpResponse.StatusCode,
         StatusDescription   = httpResponse.ReasonPhrase,
-#if NET
-        TrailingHeaders     = httpResponse.TrailingHeaders.GetHeaderParameters(),
-#endif
+        TrailingHeaders     = trailingHeaders ?? Array.Empty<HeaderParameter>(),
         Version             = httpResponse.RequestMessage?.Version
     };
 
