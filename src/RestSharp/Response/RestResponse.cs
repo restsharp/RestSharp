@@ -56,30 +56,39 @@ public class RestResponse(RestRequest request) : RestResponseBase(request) {
             var bytes   = stream == null ? null : await stream.ReadAsBytes(cancellationToken).ConfigureAwait(false);
             var content = bytes == null ? null : await httpResponse.GetResponseString(bytes, options.Encoding).ConfigureAwait(false);
 
-            return new(request) {
-                Content             = content,
-                ContentEncoding     = httpResponse.Content?.Headers.ContentEncoding ?? Array.Empty<string>(),
-                ContentHeaders      = httpResponse.Content?.Headers.GetHeaderParameters(),
-                ContentLength       = httpResponse.Content?.Headers.ContentLength,
-                ContentType         = httpResponse.Content?.Headers.ContentType?.MediaType,
-                Cookies             = cookieCollection,
-                ErrorException      = httpResponse.MaybeException(options.SetErrorExceptionOnUnsuccessfulStatusCode),
-                Headers             = httpResponse.Headers.GetHeaderParameters(),
-                IsSuccessStatusCode = httpResponse.IsSuccessStatusCode,
-                RawBytes            = bytes,
-                ResponseStatus      = options.CalculateResponseStatus(httpResponse),
-                ResponseUri         = GetResponseUri(httpResponse),
-                RootElement         = request.RootElement,
-                Server              = httpResponse.Headers.Server.ToString(),
-                StatusCode          = httpResponse.StatusCode,
-                StatusDescription   = httpResponse.ReasonPhrase,
-#if NET
-                TrailingHeaders     = httpResponse.TrailingHeaders.GetHeaderParameters(),
-#endif
-                Version             = httpResponse.RequestMessage?.Version
-            };
+            return FromHttpResponseHeaders(httpResponse, request, options, cookieCollection, bytes, content);
         }
     }
+
+    internal static RestResponse FromHttpResponseHeaders(
+        HttpResponseMessage       httpResponse,
+        RestRequest               request,
+        ReadOnlyRestClientOptions options,
+        CookieCollection?         cookieCollection,
+        byte[]?                   bytes   = null,
+        string?                   content = null
+    ) => new(request) {
+        Content             = content,
+        ContentEncoding     = httpResponse.Content?.Headers.ContentEncoding ?? Array.Empty<string>(),
+        ContentHeaders      = httpResponse.Content?.Headers.GetHeaderParameters(),
+        ContentLength       = httpResponse.Content?.Headers.ContentLength,
+        ContentType         = httpResponse.Content?.Headers.ContentType?.MediaType,
+        Cookies             = cookieCollection,
+        ErrorException      = httpResponse.MaybeException(options.SetErrorExceptionOnUnsuccessfulStatusCode),
+        Headers             = httpResponse.Headers.GetHeaderParameters(),
+        IsSuccessStatusCode = httpResponse.IsSuccessStatusCode,
+        RawBytes            = bytes,
+        ResponseStatus      = options.CalculateResponseStatus(httpResponse),
+        ResponseUri         = GetResponseUri(httpResponse),
+        RootElement         = request.RootElement,
+        Server              = httpResponse.Headers.Server.ToString(),
+        StatusCode          = httpResponse.StatusCode,
+        StatusDescription   = httpResponse.ReasonPhrase,
+#if NET
+        TrailingHeaders     = httpResponse.TrailingHeaders.GetHeaderParameters(),
+#endif
+        Version             = httpResponse.RequestMessage?.Version
+    };
 
     public RestResponse() : this(new()) { }
 

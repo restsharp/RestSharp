@@ -34,7 +34,7 @@ public delegate void ConfigureRestClient(RestClientOptions options);
 /// Client to translate RestRequests into Http requests and process response result
 /// </summary>
 // ReSharper disable once ClassWithVirtualMembersNeverInherited.Global
-public partial class RestClient : IRestClient {
+public partial class RestClient : IRestClient, IDownloadClient {
     /// <summary>
     /// Content types that will be sent in the Accept header. The list is populated from the known serializers.
     /// If you need to send something else by default, set this property to a different value.

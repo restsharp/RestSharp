@@ -36,28 +36,83 @@ public partial class RestClient {
                 )
                 .ConfigureAwait(false)
             : GetErrorResponse(request, internalResponse.Exception, internalResponse.TimeoutToken);
-        response.MergedParameters = new RequestParameters(request.Parameters.Union(DefaultParameters));
-        await OnAfterRequest(response, cancellationToken).ConfigureAwait(false);
+        await FinalizeResponseAsync(response, cancellationToken).ConfigureAwait(false);
 
         return Options.ThrowOnAnyError ? response.ThrowIfError() : response;
     }
 
     /// <inheritdoc />
     [PublicAPI]
-    public async Task<Stream?> DownloadStreamAsync(RestRequest request, CancellationToken cancellationToken = default) {
+    public async Task<DownloadResult> DownloadAsync(RestRequest request, CancellationToken cancellationToken = default) {
         // Make sure we only read the headers, so we can stream the content body efficiently
         request.CompletionOption = HttpCompletionOption.ResponseHeadersRead;
-        var response = await ExecuteRequestAsync(request, cancellationToken).ConfigureAwait(false);
+        var internalResponse = await ExecuteRequestAsync(request, cancellationToken).ConfigureAwait(false);
 
-        var exception = response.Exception ?? response.ResponseMessage?.MaybeException(Options.SetErrorExceptionOnUnsuccessfulStatusCode);
-
-        if (exception != null) {
-            return Options.ThrowOnAnyError ? throw exception : null;
+        if (internalResponse.Exception != null || internalResponse.ResponseMessage == null) {
+            using (internalResponse) {
+                var errorResponse = GetErrorResponse(
+                    request,
+                    internalResponse.Exception ?? new HttpRequestException("No response received"),
+                    internalResponse.TimeoutToken
+                );
+                return await FinalizeDownloadResult(null, errorResponse, cancellationToken).ConfigureAwait(false);
+            }
         }
 
-        if (response.ResponseMessage == null) return null;
+        var httpResponse = internalResponse.ResponseMessage;
+        var cookies      = internalResponse.CookieContainer?.GetCookies(internalResponse.Url);
 
-        return await response.ResponseMessage.ReadResponseStream(request.ResponseWriter, cancellationToken).ConfigureAwait(false);
+        if (!httpResponse.IsSuccessStatusCode) {
+            using (internalResponse) {
+                var failureResponse = await RestResponse.FromHttpResponse(
+                    httpResponse, request, Options, cookies, cancellationToken
+                ).ConfigureAwait(false);
+                return await FinalizeDownloadResult(null, failureResponse, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        try {
+            var stream = await httpResponse.ReadResponseStream(request.ResponseWriter, cancellationToken).ConfigureAwait(false);
+            var successResponse = RestResponse.FromHttpResponseHeaders(httpResponse, request, Options, cookies);
+            var result = await FinalizeDownloadResult(stream, successResponse, cancellationToken).ConfigureAwait(false);
+
+            if (stream == null) {
+                internalResponse.Dispose();
+            }
+
+            return result;
+        }
+        catch {
+            internalResponse.Dispose();
+            throw;
+        }
+    }
+
+    async Task<DownloadResult> FinalizeDownloadResult(
+        Stream?           stream,
+        RestResponse      response,
+        CancellationToken cancellationToken
+    ) {
+        await FinalizeResponseAsync(response, cancellationToken).ConfigureAwait(false);
+        return new(stream, response);
+    }
+
+    async Task FinalizeResponseAsync(RestResponse response, CancellationToken cancellationToken) {
+        response.MergedParameters = new RequestParameters(response.Request.Parameters.Union(DefaultParameters));
+        await OnAfterRequest(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    [PublicAPI]
+    public async Task<Stream?> DownloadStreamAsync(RestRequest request, CancellationToken cancellationToken = default) {
+        var result = await DownloadAsync(request, cancellationToken).ConfigureAwait(false);
+
+        if (!result.IsSuccess && Options.ThrowOnAnyError) {
+            var exception = result.Response.ErrorException ?? result.Response.GetException();
+            if (exception != null) throw exception;
+        }
+
+        return result.Stream;
     }
 
     static RestResponse GetErrorResponse(RestRequest request, Exception exception, CancellationToken timeoutToken) {
