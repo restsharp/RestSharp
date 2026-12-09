@@ -102,7 +102,7 @@ public sealed class DownloadResultTests : IDisposable {
     [Fact]
     public async Task DownloadAsync_transport_error_populates_error_response_without_throwing() {
         using var client = new RestClient(
-            new RestClientOptions("https://dummy.org") {
+            new RestClientOptions(_server.Url!) {
                 ConfigureMessageHandler = _ => new ThrowingMessageHandler(new HttpRequestException("Simulated transport failure")),
                 ThrowOnAnyError         = true
             }

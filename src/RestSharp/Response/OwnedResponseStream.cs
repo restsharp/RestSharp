@@ -60,11 +60,27 @@ sealed class OwnedResponseStream(
         return read;
     }
 
+#if NET
+    public override int Read(Span<byte> buffer) {
+        var read = _inner.Read(buffer);
+        if (read == 0) TryPopulateTrailers();
+        return read;
+    }
+#endif
+
     public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) {
         var read = await _inner.ReadAsync(buffer, offset, count, cancellationToken).ConfigureAwait(false);
         if (read == 0) TryPopulateTrailers();
         return read;
     }
+
+#if NET
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) {
+        var read = await _inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+        if (read == 0) TryPopulateTrailers();
+        return read;
+    }
+#endif
 
     public override int ReadByte() {
         var value = _inner.ReadByte();
@@ -87,8 +103,17 @@ sealed class OwnedResponseStream(
 
     public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
 
+#if NET
+    public override void Write(ReadOnlySpan<byte> buffer) => _inner.Write(buffer);
+#endif
+
     public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         => _inner.WriteAsync(buffer, offset, count, cancellationToken);
+
+#if NET
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        => _inner.WriteAsync(buffer, cancellationToken);
+#endif
 
     public override void WriteByte(byte value) => _inner.WriteByte(value);
 
@@ -108,32 +133,15 @@ sealed class OwnedResponseStream(
         TryPopulateTrailers();
     }
 
-    public override int Read(Span<byte> buffer) {
-        var read = _inner.Read(buffer);
-        if (read == 0) TryPopulateTrailers();
-        return read;
-    }
-
-    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) {
-        var read = await _inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
-        if (read == 0) TryPopulateTrailers();
-        return read;
-    }
-
-    public override void Write(ReadOnlySpan<byte> buffer) => _inner.Write(buffer);
-
-    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
-        => _inner.WriteAsync(buffer, cancellationToken);
-
     public override async ValueTask DisposeAsync() {
         if (Interlocked.Exchange(ref _disposed, 1) == 0) {
             await _inner.DisposeAsync().ConfigureAwait(false);
-            var owner = Interlocked.Exchange(ref _owner, null);
-            if (owner is IAsyncDisposable asyncOwner) {
+            var disposableOwner = Interlocked.Exchange(ref _owner, null);
+            if (disposableOwner is IAsyncDisposable asyncOwner) {
                 await asyncOwner.DisposeAsync().ConfigureAwait(false);
             }
             else {
-                owner?.Dispose();
+                disposableOwner?.Dispose();
             }
         }
 

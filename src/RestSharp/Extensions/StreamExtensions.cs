@@ -54,11 +54,10 @@ static class StreamExtensions {
 
         while (true) {
             var toRead = Math.Min(buffer.Length, maxBytes - totalRead + 1);
-            int read;
 #if NET
-            read = await input.ReadAsync(buffer.AsMemory(0, toRead), cancellationToken).ConfigureAwait(false);
+            var read = await input.ReadAsync(buffer.AsMemory(0, toRead), cancellationToken).ConfigureAwait(false);
 #else
-            read = await input.ReadAsync(buffer, 0, toRead, cancellationToken).ConfigureAwait(false);
+            var read = await input.ReadAsync(buffer, 0, toRead, cancellationToken).ConfigureAwait(false);
 #endif
             if (read == 0) {
                 return (ms.ToArray(), false);
@@ -66,11 +65,19 @@ static class StreamExtensions {
 
             var remaining = maxBytes - totalRead;
             if (read > remaining) {
-                ms.Write(buffer, 0, remaining);
+#if NET
+                await ms.WriteAsync(buffer.AsMemory(0, remaining), cancellationToken).ConfigureAwait(false);
+#else
+                await ms.WriteAsync(buffer, 0, remaining, cancellationToken).ConfigureAwait(false);
+#endif
                 return (ms.ToArray(), true);
             }
 
-            ms.Write(buffer, 0, read);
+#if NET
+            await ms.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+#else
+            await ms.WriteAsync(buffer, 0, read, cancellationToken).ConfigureAwait(false);
+#endif
             totalRead += read;
         }
     }

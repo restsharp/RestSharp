@@ -77,21 +77,40 @@ public partial class RestClient {
             }
         }
 
-        Stream? stream = null;
+        Stream? stream;
         try {
             stream = await httpResponse.ReadResponseStream(request.ResponseWriter, cancellationToken).ConfigureAwait(false);
+        }
+        catch {
+            internalResponse.Dispose();
+            throw;
+        }
 
-            if (stream == null) {
+        if (stream == null) {
+            using (internalResponse) {
                 var noStreamResponse = RestResponse.FromHttpResponseHeaders(httpResponse, request, Options, cookies);
-                internalResponse.Dispose();
                 return await FinalizeDownloadResult(request, null, noStreamResponse, false, null, cancellationToken)
                     .ConfigureAwait(false);
             }
+        }
 
-            var successResponse = RestResponse.FromHttpResponseHeaders(httpResponse, request, Options, cookies);
+        RestResponse successResponse;
+        try {
+            successResponse = RestResponse.FromHttpResponseHeaders(httpResponse, request, Options, cookies);
             internalResponse.DisposeTimeout();
-            var ownedStream = new OwnedResponseStream(stream, internalResponse, httpResponse, successResponse);
-            stream = ownedStream;
+        }
+        catch {
+#if NET
+            await stream.DisposeAsync().ConfigureAwait(false);
+#else
+            stream.Dispose();
+#endif
+            internalResponse.Dispose();
+            throw;
+        }
+
+        var ownedStream = new OwnedResponseStream(stream, internalResponse, httpResponse, successResponse);
+        try {
             return await FinalizeDownloadResult(
                 request,
                 ownedStream,
@@ -102,8 +121,11 @@ public partial class RestClient {
             ).ConfigureAwait(false);
         }
         catch {
-            stream?.Dispose();
-            internalResponse.Dispose();
+#if NET
+            await ownedStream.DisposeAsync().ConfigureAwait(false);
+#else
+            ownedStream.Dispose();
+#endif
             throw;
         }
     }
@@ -160,11 +182,15 @@ public partial class RestClient {
     }
 
     static void PopulateBodyReadFailure(RestResponse failureResponse, Exception ex, CancellationToken timeoutToken) {
-        failureResponse.ResponseStatus = ex is OperationCanceledException
-            ? timeoutToken.IsCancellationRequested
+        if (ex is OperationCanceledException) {
+            failureResponse.ResponseStatus = timeoutToken.IsCancellationRequested
                 ? ResponseStatus.TimedOut
-                : ResponseStatus.Aborted
-            : ResponseStatus.Error;
+                : ResponseStatus.Aborted;
+        }
+        else {
+            failureResponse.ResponseStatus = ResponseStatus.Error;
+        }
+
         failureResponse.AddException(ex);
     }
 
