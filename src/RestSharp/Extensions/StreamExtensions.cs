@@ -39,4 +39,46 @@ static class StreamExtensions {
 
         return ms.ToArray();
     }
+
+    /// <summary>
+    /// Read up to <paramref name="maxBytes"/> from a stream into a byte array, returning whether additional bytes remained unread.
+    /// </summary>
+    public static async Task<(byte[] Bytes, bool Truncated)> ReadAsBytesLimited(
+        this Stream       input,
+        int               maxBytes,
+        CancellationToken cancellationToken
+    ) {
+        var       buffer    = new byte[16 * 1024];
+        using var ms        = new MemoryStream();
+        var       totalRead = 0;
+
+        while (true) {
+            var toRead = Math.Min(buffer.Length, maxBytes - totalRead + 1);
+#if NET
+            var read = await input.ReadAsync(buffer.AsMemory(0, toRead), cancellationToken).ConfigureAwait(false);
+#else
+            var read = await input.ReadAsync(buffer, 0, toRead, cancellationToken).ConfigureAwait(false);
+#endif
+            if (read == 0) {
+                return (ms.ToArray(), false);
+            }
+
+            var remaining = maxBytes - totalRead;
+            if (read > remaining) {
+#if NET
+                await ms.WriteAsync(buffer.AsMemory(0, remaining), cancellationToken).ConfigureAwait(false);
+#else
+                await ms.WriteAsync(buffer, 0, remaining, cancellationToken).ConfigureAwait(false);
+#endif
+                return (ms.ToArray(), true);
+            }
+
+#if NET
+            await ms.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+#else
+            await ms.WriteAsync(buffer, 0, read, cancellationToken).ConfigureAwait(false);
+#endif
+            totalRead += read;
+        }
+    }
 }
